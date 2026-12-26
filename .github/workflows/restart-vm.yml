@@ -1,0 +1,81 @@
+name: Restart Azure VM in place
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Check the VM or restart it without changing network resources
+        type: choice
+        options:
+          - check
+          - restart
+        default: check
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: azure-vm-ip-lifecycle
+  cancel-in-progress: false
+
+jobs:
+  maintenance:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+      AZURE_CORE_ONLY_SHOW_ERRORS: 'true'
+    steps:
+      - name: Sign in to Azure using OIDC
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verify the configured running VM
+        env:
+          GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          VM: ${{ secrets.AZURE_VM_NAME }}
+          EXPECTED: ${{ secrets.AZURE_EXPECTED_VM_ID_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GROUP:?}" "${VM:?}" "${EXPECTED:?}"
+          # Pin the immutable Azure VM ID, not just the reusable resource name.
+          actual=$(az vm show -g "$GROUP" -n "$VM" --query vmId -o tsv)
+          [[ "$actual" =~ ^[0-9a-fA-F-]{36}$ ]]
+          digest=$(printf '%s' "${actual,,}" | sha256sum | cut -d' ' -f1)
+          if [[ "$digest" != "$EXPECTED" ]]; then
+            echo "::error::Configured VM did not match the pinned identity."
+            exit 1
+          fi
+          state=$(az vm get-instance-view -g "$GROUP" -n "$VM" \
+            --query "instanceView.statuses[?starts_with(code, 'PowerState/')].code | [0]" -o tsv)
+          [[ "$state" == PowerState/running ]]
+          echo "VM identity and running state verified."
+
+      - name: Restart in place and verify power state
+        if: inputs.operation == 'restart'
+        env:
+          GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          VM: ${{ secrets.AZURE_VM_NAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          az vm restart --resource-group "$GROUP" --name "$VM" --output none
+          for attempt in {1..24}; do
+            state=$(az vm get-instance-view -g "$GROUP" -n "$VM" \
+              --query "instanceView.statuses[?starts_with(code, 'PowerState/')].code | [0]" -o tsv)
+            if [[ "$state" == PowerState/running ]]; then
+              echo "Azure reports the VM is running after restart."
+              exit 0
+            fi
+            echo "Waiting for Azure to report running state ($attempt/24)."
+            sleep 10
+          done
+          echo "::error::Azure did not report running state in time."
+          exit 1
