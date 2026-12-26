@@ -26,7 +26,6 @@ jobs:
     permissions:
       id-token: write
     env:
-      AZURE_CORE_OUTPUT: none
       AZURE_CORE_ONLY_SHOW_ERRORS: 'true'
     steps:
       - name: Sign in to Azure using OIDC
