@@ -1,0 +1,94 @@
+name: Maintain Azure VM over IPv6
+run-name: IPv6 maintenance - ${{ inputs.operation }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Power operation for the pinned VM while its public IPv4 is detached
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - start
+          - deallocate
+
+permissions: {}
+
+concurrency:
+  group: azure-vm-ip-lifecycle
+  cancel-in-progress: false
+
+jobs:
+  maintenance:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      id-token: write
+    env:
+      AZURE_CORE_ONLY_SHOW_ERRORS: 'true'
+    steps:
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Check VM identity, network and power state
+        env:
+          GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          VM: ${{ secrets.AZURE_VM_NAME }}
+          NIC: ${{ secrets.AZURE_NIC_NAME }}
+          EXPECTED: ${{ secrets.AZURE_EXPECTED_VM_ID_SHA256 }}
+          OPERATION: ${{ inputs.operation }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GROUP:?}" "${VM:?}" "${NIC:?}" "${EXPECTED:?}"
+          verify_target() {
+            local vm_json nic_json actual digest
+            vm_json=$(az vm show -g "$GROUP" -n "$VM" -o json)
+            actual=$(jq -er '.vmId' <<<"$vm_json")
+            [[ "$actual" =~ ^[0-9a-fA-F-]{36}$ ]]
+            digest=$(printf '%s' "${actual,,}" | sha256sum | cut -d' ' -f1)
+            [[ "$digest" == "$EXPECTED" ]] || { echo "::error::Unexpected VM identity"; return 1; }
+            nic_json=$(az network nic show -g "$GROUP" -n "$NIC" -o json)
+            jq -e --argjson vm "$vm_json" '
+              ($vm.networkProfile.networkInterfaces | length) == 1 and
+              (.id | ascii_downcase) == ($vm.networkProfile.networkInterfaces[0].id | ascii_downcase) and
+              .provisioningState == "Succeeded" and
+              (.ipConfigurations | length) == 2 and
+              any(.ipConfigurations[]; .privateIPAddressVersion == "IPv4" and .publicIPAddress == null) and
+              any(.ipConfigurations[]; .privateIPAddressVersion == "IPv6" and (.publicIPAddress.id | type) == "string")
+            ' <<<"$nic_json" >/dev/null || { echo "::error::Unexpected NIC or public IP bindings"; return 1; }
+          }
+          power_state() {
+            az vm get-instance-view -g "$GROUP" -n "$VM" \
+              --query "instanceView.statuses[?starts_with(code, 'PowerState/')].code | [0]" -o tsv
+          }
+          verify_target
+          state=$(power_state)
+          echo "Verified VM and network. Power state $state"
+          case "$OPERATION/$state" in
+            check/*|start/PowerState/running|deallocate/PowerState/deallocated) exit 0 ;;
+            start/PowerState/deallocated)
+              target=PowerState/running
+              az vm start -g "$GROUP" -n "$VM" --no-wait -o none ;;
+            deallocate/PowerState/running|deallocate/PowerState/stopped)
+              target=PowerState/deallocated
+              az vm deallocate -g "$GROUP" -n "$VM" --no-wait -o none ;;
+            *) echo "::error::Unexpected operation or transitional state"; exit 1 ;;
+          esac
+          for attempt in {1..35}; do
+            sleep 10
+            if [[ "$(power_state)" == "$target" ]]; then
+              verify_target
+              echo "Verified $target with unchanged network bindings."
+              exit 0
+            fi
+          done
+          echo "::error::Power transition did not finish in time"
+          exit 1
